@@ -15,7 +15,7 @@ Documenter.makedocs(;
         FlowInvariantTransfer.Compressible, FlowInvariantTransfer.Spherical],
     sitename = "FlowInvariantTransfer.jl",
     authors  = "Jordan Benjamin",
-    checkdocs = :exports,
+    checkdocs = :all,
     format   = Documenter.HTML(;
         prettyurls = get(ENV, "CI", "false") == "true",
         canonical  = "https://jbphyswx.github.io/FlowInvariantTransfer.jl",
