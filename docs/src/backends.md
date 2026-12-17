@@ -337,8 +337,10 @@ Notes:
   cumulative sum. `✓*` compressible is a single FFT pipeline: its `Threaded` path threads the FFTs. Its
   GPU path uses broadcasts and one device scatter into the shell sums. TOD's GPU
   path is the serial triad loop on device arrays (`GPUArraysCore` methods; the small per-triad
-  eigenproblem runs on the host). GPU verified on `GPUBackend(KA.CPU())` and on JLArrays device-generic
-  building blocks (cuFFT rides `AbstractFFTs` on a `CuArray` by construction).
+  eigenproblem runs on the host). The direct sums are broadcasts over the output indices, so DirectSum
+  runs on device arrays too. GPU verified on `GPUBackend(KA.CPU())` and on JLArrays: the direct-sum
+  spectral flux and compressible transfer, and the device-generic building blocks (cuFFT rides
+  `AbstractFFTs` on a `CuArray` by construction).
 - **Distributed** partitions the outer loop of the loop diagnostics across worker processes, with
   `DistributedBackend(ThreadedBackend())` threading each worker. `✓†` one field's spectral flux or
   compressible transfer runs on the caller under the inner backend; their batches divide snapshots among

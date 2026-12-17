@@ -5,6 +5,7 @@ using FlowTransformBindings: FlowTransformBindings as FTB
 using ComputationalBackends: ComputationalBackends
 using SpectralBackends: SpectralBackends
 using ..ShellBinning: ShellBinning
+using ..NonlinearTerm: NonlinearTerm
 
 export calculate_compressible_flux, calculate_compressible_flux!, calculate_compressible_flux_batch,
        CompressibleWorkspace
@@ -25,61 +26,35 @@ export calculate_compressible_flux, calculate_compressible_flux!, calculate_comp
 #     𝒩₁ = (u·∇)v + v(∇·u) = ∂_j(v ⊗ u)_j ,   𝒩₂ = (u·∇)u ,   v = ρu.
 # ---------------------------------------------------------------------------
 
-# Direct transforms on the spatial dimensions of an (ms..., C) coefficient / (ns..., C) physical field:
-# analysis Σ_x f(x) e^{-i k·x}/N, synthesis Σ_k f̂(k) e^{+i k·x}, with x_d = (I_d-1)/n_d and integer
-# wavenumber index k_d. The physical side is real, the synthesis of a Hermitian spectrum. Synthesis
-# sums the stored coefficients with the Hermitian weight (`FlowTransformBindings.mode_fold`), equal
-# to the full-spectrum sum on either layout.
-@inline function _synth_at(field_hat, c, ks, xI, ns::NTuple{nd,Int}, ms::NTuple{nd,Int}, kfac) where {nd}
-    FT = real(eltype(field_hat))
-    acc = zero(complex(FT))
-    @inbounds for kI in CartesianIndices(ms)
-        phase = zero(FT)
-        for d in 1:nd
-            phase += FT(2π) * FTB.mode_frequency(ks[d], kI[d]) *
-                     FT(xI[d] - 1) / FT(ns[d])
-        end
-        acc += FTB.mode_fold(ks, kI) * kfac(kI) * field_hat[kI, c] * cis(phase)
-    end
-    return real(acc)
-end
-
-# In-place explicit synthesis/analysis writing into `out` (no allocation) — for the workspace path.
-function _idft!(out, field_hat, ks, ns::NTuple{nd,Int}, ms::NTuple{nd,Int}) where {nd}
-    C = size(field_hat, nd + 1)
-    one_ = one(real(eltype(field_hat)))
-    @inbounds for c in 1:C, xI in CartesianIndices(ns)
-        out[xI, c] = _synth_at(field_hat, c, ks, xI, ns, ms, _ -> one_)
+# Direct transforms on the spatial dimensions of an (ms..., C) coefficient / (ns..., C) physical field, by
+# the direct sums of `NonlinearTerm`: synthesis Σ_k f̂(k) e^{+i k·x} (real, the synthesis of a Hermitian
+# spectrum) and analysis Σ_x f(x) e^{-i k·x}/N. `axes` are the wavenumber axes of `NonlinearTerm._sum_axes`.
+function _idft!(out, field_hat, axes, ns::NTuple{nd,Int}) where {nd}
+    for c in 1:size(field_hat, nd + 1)
+        NonlinearTerm._direct_synthesis!(selectdim(out, nd + 1, c), selectdim(field_hat, nd + 1, c), axes, ns,
+                                         false, nothing, 0)
     end
     return out
 end
 
-function _dft!(out, field_phys, ks, ns::NTuple{nd,Int}, ms::NTuple{nd,Int}) where {nd}
+function _dft!(out, field_phys, axes, ns::NTuple{nd,Int}) where {nd}
     FT = real(eltype(field_phys))
-    C  = size(field_phys, nd + 1)
-    Np = prod(ns)
-    @inbounds for c in 1:C, kI in CartesianIndices(ms)
-        acc = zero(complex(FT))
-        for xI in CartesianIndices(ns)
-            phase = zero(FT)
-            for d in 1:nd
-                phase += FT(2π) * FTB.mode_frequency(ks[d], kI[d]) *
-                         FT(xI[d] - 1) / FT(ns[d])
-            end
-            acc += field_phys[xI, c] * cis(-phase)
-        end
-        out[kI, c] = acc / FT(Np)
+    scale = one(FT) / FT(prod(ns))
+    for c in 1:size(field_phys, nd + 1)
+        NonlinearTerm._direct_analysis!(selectdim(out, nd + 1, c), selectdim(field_phys, nd + 1, c), axes, ns,
+                                        scale, false)
     end
     return out
 end
 
-# In-place gradient (folds i k_d into the synthesis sum) writing into g (ns...,C,nd). `kd` holds each
+# The gradient `∂_d f_c` into `g[…, c, d]`, the synthesis with `i k_d` on each coefficient. `kd` holds each
 # axis's derivative wavenumbers (`FlowTransformBindings.wavenumber_arrays(...; derivative = true)`, or the
 # padded-grid table), zero where the grid derivative of a mode vanishes.
-function _grad_phys!(g, field_hat, ks, ns::NTuple{nd,Int}, ms::NTuple{nd,Int}, kd) where {nd}
-    C = size(field_hat, nd + 1)
-    @inbounds for d in 1:nd, c in 1:C, xI in CartesianIndices(ns)
-        g[xI, c, d] = _synth_at(field_hat, c, ks, xI, ns, ms, kI -> im * kd[d][kI[d]])
+function _grad_phys!(g, field_hat, axes, ns::NTuple{nd,Int}, kd) where {nd}
+    colons = ntuple(_ -> Colon(), Val(nd))
+    for d in 1:nd, c in 1:size(field_hat, nd + 1)
+        NonlinearTerm._direct_synthesis!(view(g, colons..., c, d), view(field_hat, colons..., c), axes, ns,
+                                         false, kd[d], d)
     end
     return g
 end
@@ -102,11 +77,11 @@ struct TransformContext{IDB, DFB, GRB}
 end
 
 function _directsum_tf(ks, ns::NTuple{nd,Int}, kd) where {nd}
-    ms = FTB.spectral_size(ks)
+    axes = NonlinearTerm._sum_axes(ks)
     return TransformContext(
-        (out, fh) -> _idft!(out, fh, ks, ns, ms),
-        (out, fp) -> _dft!(out, fp, ks, ns, ms),
-        (g, fh) -> _grad_phys!(g, fh, ks, ns, ms, kd),
+        (out, fh) -> _idft!(out, fh, axes, ns),
+        (out, fp) -> _dft!(out, fp, axes, ns),
+        (g, fh) -> _grad_phys!(g, fh, axes, ns, kd),
     )
 end
 
@@ -198,8 +173,7 @@ them (`FlowTransformBindings.padded_length(N, 3)`) and returns every spectral ou
 `pressure_hat` allocates pressure-dilatation scratch.
 
 `execution` places the work: `ThreadedBackend()` threads the transforms, and `GPUBackend(dev)` puts
-every buffer on `dev`, with buffers there for host inputs. The direct-sum transform indexes scalars, so
-a workspace on a device takes the FFT.
+every buffer on `dev`, with buffers there for host inputs.
 """
 function CompressibleWorkspace(velocity_hat, ks;
                                transform::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
@@ -219,9 +193,6 @@ function CompressibleWorkspace(velocity_hat, ks;
     # An array in the memory `execution` computes in: `velocity_hat`, or its copy on the device.
     vbuf  = Types._staging_buffer(execution, velocity_hat)
     proto = vbuf === nothing ? velocity_hat : vbuf
-    (transform isa SpectralBackends.DirectSumSpectralBackend && Types._is_device(proto)) && throw(ArgumentError(
-        "SpectralBackends.DirectSumSpectralBackend indexes scalars and cannot run in device memory; pass " *
-        "transform = SpectralBackends.FFTSpectralBackend() for a device execution backend."))
     # One FFT pipeline with no outer loop, so `ThreadedBackend` threads the FFTs.
     fft_nthreads = execution isa ComputationalBackends.ThreadedBackend ? Threads.nthreads() : 1
     padded = dealiasing isa Types.PaddedThreeHalves

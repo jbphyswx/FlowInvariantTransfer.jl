@@ -31,13 +31,13 @@ PencilArrays = "0e08944d-e94e-41b1-9406-dcf66b6a9d2e"
 PencilFFTs = "4a48f351-57a6-4416-9ec4-c37015456aae"
 
 [sources]
-CoarseGrainingEnergyFluxes = {url = "https://github.com/jbphyswx/CoarseGrainingEnergyFluxes.jl.git"}
+CoarseGrainingEnergyFluxes = {rev = "main", url = "https://github.com/jbphyswx/CoarseGrainingEnergyFluxes.jl.git"}
 ComputationalBackends = {rev = "main", url = "https://github.com/jbphyswx/ComputationalBackends.jl.git"}
-FlowFieldSpectra = {url = "https://github.com/jbphyswx/FlowFieldSpectra.jl.git"}
-FlowGeometries = {url = "https://github.com/jbphyswx/FlowGeometries.jl"}
+FlowFieldSpectra = {rev = "main", url = "https://github.com/jbphyswx/FlowFieldSpectra.jl.git"}
+FlowGeometries = {rev = "main", url = "https://github.com/jbphyswx/FlowGeometries.jl"}
 FlowTransformBindings = {rev = "main", url = "https://github.com/jbphyswx/FlowTransformBindings.jl.git"}
-HelmholtzDecomposition = {url = "https://github.com/jbphyswx/HelmholtzDecomposition.jl.git"}
-NUFSHT = {url = "https://github.com/jbphyswx/NUFSHT.jl.git"}
+HelmholtzDecomposition = {rev = "main", url = "https://github.com/jbphyswx/HelmholtzDecomposition.jl.git"}
+NUFSHT = {rev = "main", url = "https://github.com/jbphyswx/NUFSHT.jl.git"}
 SpectralBackends = {rev = "main", url = "https://github.com/jbphyswx/SpectralBackends.jl.git"}
 
 [extensions]

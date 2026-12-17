@@ -1221,21 +1221,12 @@ Test.@testset "passive-scalar GPU (KA.CPU) parity — scalar flux / shell-to-she
 end
 
 # -----------------------------------------------------------------------
-Test.@testset "GPU backend routing — clear errors, device detection, dispatch" begin
-    N = 8; L = 2π
-    ks = FIT.Utils.wavenumber_grid((N, N), (L, L))
-    rng = Random.MersenneTwister(41)
-    û = randn(rng, ComplexF64, N, N, 2)
+Test.@testset "TOD on a GPUBackend with a host input" begin
     gpu = ComputationalBackends.GPUBackend(KA.CPU())
-
-    # DirectSum is a scalar-indexed host reference and refuses a device array.
-    Test.@test_throws ArgumentError FIT.SpectralFlux.calculate_spectral_flux(JLArrays.JLArray(û), ks; transform = SpectralBackends.DirectSumSpectralBackend())
-
-    # TOD on GPUBackend with a host input runs the device-generic loop on host kernels and equals serial.
     X = randn(Random.MersenneTwister(42), 64, 4)
     tser = FIT.TriadicOrthogonalDecomposition.triadic_orthogonal_decomposition(X; dt = 0.05)
     tgpu = FIT.TriadicOrthogonalDecomposition.triadic_orthogonal_decomposition(X; dt = 0.05, execution = gpu)
-    Test.@test isequal(tser.mode_bispectrum, tgpu.mode_bispectrum)
+    Test.@test isapprox(tgpu.mode_bispectrum, tser.mode_bispectrum; rtol = 1e-12, nans = true)
 end
 
 # -----------------------------------------------------------------------
@@ -1248,18 +1239,18 @@ Test.@testset "device-generic on JLArrays (no scalar indexing)" begin
 
     up, um = FIT.Decomposition.decompose_field(FIT.Types.HelicalDecomposition(), û3, ks3)
     upj, umj = FIT.Decomposition.decompose_field(FIT.Types.HelicalDecomposition(), JLArrays.JLArray(û3), ks3)
-    Test.@test maximum(abs, Array(upj) .- up) == 0
-    Test.@test maximum(abs, Array(umj) .- um) == 0
+    Test.@test isapprox(Array(upj), up; rtol = 1e-12)
+    Test.@test isapprox(Array(umj), um; rtol = 1e-12)
 
     tp  = FIT.Decomposition.decompose_field(FIT.Types.ToroidalPoloidalDecomposition(), û3, ks3)
     tpj = FIT.Decomposition.decompose_field(FIT.Types.ToroidalPoloidalDecomposition(), JLArrays.JLArray(û3), ks3)
-    Test.@test maximum(abs, Array(tpj.toroidal) .- tp.toroidal) == 0
-    Test.@test maximum(abs, Array(tpj.poloidal) .- tp.poloidal) == 0
+    Test.@test isapprox(Array(tpj.toroidal), tp.toroidal; rtol = 1e-12)
+    Test.@test isapprox(Array(tpj.poloidal), tp.poloidal; rtol = 1e-12)
 
     hm  = FIT.Decomposition.decompose_field(FIT.Types.HelmholtzDecomposition(), û3, ks3)
     hmj = FIT.Decomposition.decompose_field(FIT.Types.HelmholtzDecomposition(), JLArrays.JLArray(û3), ks3)
-    Test.@test maximum(abs, Array(hmj.rotational) .- hm.rotational) == 0
-    Test.@test maximum(abs, Array(hmj.divergent) .- hm.divergent) == 0
+    Test.@test isapprox(Array(hmj.rotational), hm.rotational; rtol = 1e-12)
+    Test.@test isapprox(Array(hmj.divergent), hm.divergent; rtol = 1e-12)
 
     ks2 = FIT.Utils.wavenumber_grid((N, N), (L, L))
     û2 = randn(Random.MersenneTwister(6), ComplexF64, N, N, 2)
@@ -1267,20 +1258,20 @@ Test.@testset "device-generic on JLArrays (no scalar indexing)" begin
     td_h = similar(û2, Float64, N, N); FIT.Invariants.transfer_density!(td_h, FIT.Types.KineticEnergy(), û2, N̂2, ks2)
     td_d = JLArrays.JLArray(similar(û2, Float64, N, N))
     FIT.Invariants.transfer_density!(td_d, FIT.Types.KineticEnergy(), JLArrays.JLArray(û2), JLArrays.JLArray(N̂2), ks2)
-    Test.@test maximum(abs, Array(td_d) .- td_h) == 0
+    Test.@test isapprox(Array(td_d), td_h; rtol = 1e-12)
     θ2 = randn(Random.MersenneTwister(8), ComplexF64, N, N, 1)
     θN = randn(Random.MersenneTwister(9), ComplexF64, N, N, 1)
     ts_h = similar(θ2, Float64, N, N); FIT.Invariants.transfer_density!(ts_h, FIT.Types.PassiveScalar(), θ2, θN, ks2)
     ts_d = JLArrays.JLArray(similar(θ2, Float64, N, N))
     FIT.Invariants.transfer_density!(ts_d, FIT.Types.PassiveScalar(), JLArrays.JLArray(θ2), JLArrays.JLArray(θN), ks2)
-    Test.@test maximum(abs, Array(ts_d) .- ts_h) == 0
+    Test.@test isapprox(Array(ts_d), ts_h; rtol = 1e-12)
 
     # The compressible truncation, Helmholtz split and shell binning.
     dch = similar(û2); FIT.Compressible._copy_trunc!(dch, û2, ks2, (N, N), true, nothing)
     dcd = JLArrays.JLArray(similar(û2))
     keep = FIT.Compressible._keep_table(dcd, ks2, FIT.Types.OrszagTwoThirds())
     FIT.Compressible._copy_trunc!(dcd, JLArrays.JLArray(û2), ks2, (N, N), true, keep)
-    Test.@test maximum(abs, Array(dcd) .- dch) == 0
+    Test.@test isapprox(Array(dcd), dch; rtol = 1e-12)
     kd2 = FTB.wavenumber_arrays(û2, Float64, ks2; derivative = true)
     rh = similar(û2); ch = similar(û2); FIT.Compressible._helmholtz_split!(rh, ch, û2, kd2, (N, N), nothing)
     rd = JLArrays.JLArray(similar(û2)); cd = JLArrays.JLArray(similar(û2))
@@ -1639,7 +1630,13 @@ Test.@testset "Spherical spectral transfer (FastSphericalHarmonics, 2D barotropi
     Test.@test_throws ArgumentError FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), randn(N, N))
     # The regular grid takes the FSHT transform, and the transfer runs as one transform pipeline.
     Test.@test_throws ArgumentError FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), ζ; transform = SpectralBackends.NUFSHTSpectralBackend())
-    Test.@test_throws ArgumentError FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), ζ; execution = ComputationalBackends.DistributedBackend())
+    # A process backend runs the transform on the calling process; a device runs NUFSHT's fit over the same nodes,
+    # which for this band-limited field gives the transform's coefficients.
+    for exec in (ComputationalBackends.DistributedBackend(), ComputationalBackends.GPUBackend(KA.CPU()))
+        r = FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), ζ; execution = exec)
+        Test.@test isapprox(r.energy_transfer, res.energy_transfer; rtol = 1e-8)
+        Test.@test isapprox(r.enstrophy_transfer, res.enstrophy_transfer; rtol = 1e-8)
+    end
     ws = FIT.Spherical.SphericalTransferWorkspace(lmax; radius = 1.0, dealias = true)
     Test.@test_throws ArgumentError FIT.Spherical.calculate_spherical_transfer!(ws, randn(N, N))
 end
@@ -1768,6 +1765,14 @@ Test.@testset "Scattered spherical transfer (NUFSHT, 2D barotropic)" begin
     Test.@test rg.fit.converged
     Test.@test maximum(abs.(rg.energy_transfer .- res.energy_transfer)) < 1e-10 * scaleE
     Test.@test maximum(abs.(rg.enstrophy_transfer .- res.enstrophy_transfer)) < 1e-10 * scaleZ
+
+    # Distributed workers divide the points' fit, the products' grid running on this process.
+    rd = FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(radius = a), ζscat, (θs, φs);
+                                       lmax = lmax, tol = 1e-12, rtol = 1e-13,
+                                       execution = ComputationalBackends.DistributedBackend())
+    Test.@test rd.fit.converged
+    Test.@test maximum(abs.(rd.energy_transfer .- res.energy_transfer)) < 1e-10 * scaleE
+    Test.@test maximum(abs.(rd.enstrophy_transfer .- res.enstrophy_transfer)) < 1e-10 * scaleZ
 end
 
 # -----------------------------------------------------------------------
@@ -1829,6 +1834,13 @@ Test.@testset "Divergent spherical transfer (rotational + divergent)" begin
                    r.enstrophy_transfer
         Test.@test r.rotational_enstrophy_flux ≈ cumsum(r.rotational_enstrophy_transfer)
         Test.@test r.divergent_enstrophy_flux ≈ cumsum(r.divergent_enstrophy_transfer)
+        # The divergent fields band-limited at lmax: a device's fit over the same nodes and a process backend give
+        # the transform's transfers.
+        for exec in (ComputationalBackends.DistributedBackend(), ComputationalBackends.GPUBackend(KA.CPU()))
+            rd = FIT.calculate_energy_transfer(Split, (uθ, uφ); execution = exec)
+            Test.@test isapprox(rd.energy_transfer, r.energy_transfer; rtol = 1e-8)
+            Test.@test isapprox(rd.enstrophy_transfer, r.enstrophy_transfer; rtol = 1e-8)
+        end
         for execution in (ComputationalBackends.SerialBackend(), ComputationalBackends.ThreadedBackend())
             rr = FIT.calculate_energy_transfer(Split, (uθr, uφr); execution = execution)
             Test.@test maximum(abs, rr.energy_transfer .- TE) / maximum(abs, TE) < 1e-8

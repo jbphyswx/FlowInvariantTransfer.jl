@@ -29,20 +29,22 @@ function _is_fsh_grid(grid::FG.Grids.StructuredGrid{T, G, 2}) where {T, G <: FG.
     return nlon == 2 * nlat - 1
 end
 
-# The analyses a grid's nodes admit: the exact transform on its equiangular array; NUFSHT's tensor-product plan on a
-# tensor-product sampling whose ascending longitudes wrap the full circle in equal steps and resolve `lmax`
-# (`nlon ≥ 2·lmax + 1`), on the host; or the scattered path on its node coordinates.
+# The analyses a grid's nodes admit: the exact transform on its equiangular array, which FastSphericalHarmonics runs on
+# the host under every backend; NUFSHT's tensor-product plan on a tensor-product sampling whose ascending longitudes
+# wrap the full circle in equal steps and resolve `lmax` (`nlon ≥ 2·lmax + 1`), on the host or a device; or the
+# scattered path on its node coordinates, which a process backend divides.
 struct _FSHRoute end
 struct _TensorRoute end
 struct _NodeRoute end
 
-_route(grid, lmax, exec) = _is_fsh_grid(grid) ? _FSHRoute() :
-                           _tensor_grid(grid, lmax, exec) ? _TensorRoute() : _NodeRoute()
+_route(grid, lmax, exec) = _is_fsh_grid(grid) ? _FSHRoute() : _tensor_grid(grid, lmax, exec) ? _TensorRoute() :
+                           _NodeRoute()
 
 _tensor_grid(grid, lmax, exec) = false
 function _tensor_grid(grid::FG.Grids.StructuredGrid{T, G, 2}, lmax::Integer,
                       ::Union{ComputationalBackends.AbstractSerialBackend,
-                              ComputationalBackends.AbstractThreadedBackend}) where {
+                              ComputationalBackends.AbstractThreadedBackend,
+                              ComputationalBackends.AbstractGPUBackend}) where {
                       T, G <: FG.Geometry.AbstractSphericalGeometry{T}}
     FG.Grids.sampling(grid) isa FG.SphericalSampling.AbstractTensorProductSphericalSampling || return false
     λ = FG.Grids.coordinates(grid, 1)
@@ -122,6 +124,10 @@ _sphere_grid_check(grid) =
 _require_lmax(grid, lmax) = lmax === nothing && throw(ArgumentError(
     "this grid's sampling ($(nameof(typeof(FG.Grids.sampling(grid))))) has no exact spherical " *
     "transform, so the transfer runs on its nodes — pass `lmax` for the bandwidth to analyse at."))
+
+# The degree the transfer analyses at: the caller's, or on the exact-transform grid the `nlat − 1` its nodes fix.
+_grid_lmax(grid, ::Nothing) = size(grid, 2) - 1
+_grid_lmax(_, lmax::Integer) = lmax
 
 # ---------------------------------------------------------------------------
 # Inactive nodes. The routes below analyse every node of the grid, so the fields reach them with the
@@ -204,10 +210,11 @@ function _grid_workspace(fields, grid, lmax, inactive;
                           transform = nothing)
     _sphere_grid_check(grid)
     _is_fsh_grid(grid) || _require_lmax(grid, lmax)
+    lmax = _grid_lmax(grid, lmax)
     exec = FIT.Types.resolve_execution(execution, first(fields))
     route = _route(grid, lmax, exec)
     path = route isa _FSHRoute ? :regular : :scattered
-    FIT.Spherical._validate_spherical_backends(transform, exec, path)
+    exec = FIT.Spherical._spherical_execution(transform, exec, path)
     degree = _fit_degree(route, grid, lmax)
     T = float(real(eltype(first(fields))))
     coords = _sphere_points(grid, T)
@@ -340,11 +347,13 @@ The grid's sampling picks the analysis it admits, in three cases:
     quadrature, one transform;
   * every other node layout has them from the least-squares fit, each node weighted by its cell's area.
 
-The last two need `lmax`: the nodes alone fix no bandwidth. On the host, a tensor-product grid whose
-ascending longitude axis wraps the full circle in equal steps (an `Axes.PeriodicUniformAxis` over `2π`,
-as `Connectivity.structured_grid` builds it) with `nlon ≥ 2·lmax + 1` runs both on NUFSHT's
+The last two need `lmax`: the nodes alone fix no bandwidth. On the host and on a device, a tensor-product
+grid whose ascending longitude axis wraps the full circle in equal steps (an `Axes.PeriodicUniformAxis`
+over `2π`, as `Connectivity.structured_grid` builds it) with `nlon ≥ 2·lmax + 1` runs both on NUFSHT's
 tensor-product plan, latitude degree sums and longitude FFTs; every other grid runs them on its node
-coordinates.
+coordinates. On a device the exact-transform grid takes that plan's least-squares fit at `lmax = nlat − 1`,
+which for a field band-limited there gives the exact transform's coefficients. A process backend runs the
+exact transform on the calling process and divides the node-coordinate route's points among the processes.
 
 `inactive` sets what the grid's inactive cells hold, whatever the field stores there (`NaN` included):
 [`Types.ZeroFill`](@ref FlowInvariantTransfer.Types.ZeroFill) gives the transfer of the field extended

@@ -79,7 +79,7 @@ function compute_nonlinear_term!(
     transform::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
     advecting_hat = velocity_hat,
 )
-    transform = _checked_transform(transform, velocity_hat)
+    transform = Types.resolve_transform(transform)
     _synthesize_advecting!(ws, advecting_hat, ks, transform, dealiasing)
     _compute_advection!(ws, velocity_hat, ks, transform, dealiasing)
     return ws.N̂
@@ -100,7 +100,7 @@ function synthesize_advecting!(
     dealiasing::Types.AbstractDealiasing = Types.OrszagTwoThirds(),
     transform::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
 )
-    _synthesize_advecting!(ws, advecting_hat, ks, _checked_transform(transform, advecting_hat), dealiasing)
+    _synthesize_advecting!(ws, advecting_hat, ks, Types.resolve_transform(transform), dealiasing)
     return ws
 end
 
@@ -118,19 +118,8 @@ function compute_advection!(
     dealiasing::Types.AbstractDealiasing = Types.OrszagTwoThirds(),
     transform::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
 )
-    _compute_advection!(ws, advected_hat, ks, _checked_transform(transform, advected_hat), dealiasing)
+    _compute_advection!(ws, advected_hat, ks, Types.resolve_transform(transform), dealiasing)
     return ws.N̂
-end
-
-# The resolved transform; the direct sum scalar-indexes, so it refuses a device array before any work.
-function _checked_transform(transform, field)
-    transform = Types.resolve_transform(transform)
-    if transform isa SpectralBackends.DirectSumSpectralBackend && Types._is_device(field)
-        throw(ArgumentError(
-            "SpectralBackends.DirectSumSpectralBackend uses scalar-indexed direct sums (a host O(N²ᴰ) reference) and cannot run on " *
-            "device arrays; use `transform = SpectralBackends.FFTSpectralBackend()` (cuFFT via AbstractFFTs) for the device path."))
-    end
-    return transform
 end
 
 # Dispatch on (transform, dealiasing). The advecting velocity `u` is synthesized into
@@ -190,12 +179,9 @@ _require_pad(::Nothing) = throw(ArgumentError(
 
 # `dest[…, c] = Σ_k src[k, c] e^{ik·x}` for the first `ncomp` components, by direct sums.
 function _direct_synth_into!(dest, src_hat, ks, ncomp::Int, truncate::Bool)
-    nd = length(ks); ns = FTB.full_size(ks)
+    nd = length(ks); axes = _sum_axes(ks); ns = FTB.full_size(ks)
     for c in 1:ncomp
-        û_c = selectdim(src_hat, nd + 1, c)
-        for phys_I in CartesianIndices(ns)
-            dest[phys_I, c] = _direct_synth(û_c, ks, phys_I, truncate, I -> true)
-        end
+        _direct_synthesis!(selectdim(dest, nd + 1, c), selectdim(src_hat, nd + 1, c), axes, ns, truncate, nothing, 0)
     end
     return dest
 end
@@ -209,38 +195,14 @@ nlt_forward!(ws, ks, ::SpectralBackends.FFTSpectralBackend; truncate::Bool = tru
     _nlt_forward_fft!(ws, ks, truncate)
 
 function nlt_forward!(ws, ks, ::SpectralBackends.DirectSumSpectralBackend; truncate::Bool = true)
-    nd = length(ks)
-    M  = size(ws.N̂, nd + 1); FT = real(eltype(ws.N̂))
-    scale = one(FT) / FT(prod(FTB.full_size(ks)))
-    for comp in 1:M
-        _direct_analysis!(selectdim(ws.N̂, nd + 1, comp), selectdim(ws.N_phys, nd + 1, comp), ks, scale,
-                          I -> truncate && _is_dealiased(ks, I))
+    nd = length(ks); axes = _sum_axes(ks); ns = FTB.full_size(ks)
+    FT = real(eltype(ws.N̂))
+    scale = one(FT) / FT(prod(ns))
+    for comp in 1:size(ws.N̂, nd + 1)
+        _direct_analysis!(selectdim(ws.N̂, nd + 1, comp), selectdim(ws.N_phys, nd + 1, comp), axes, ns, scale,
+                          truncate)
     end
     return ws.N̂
-end
-
-# `dest[k] = scale · Σ_x src[x] e^{-ik·x}` over the coefficient grid of `ks`, and zero at the modes
-# `skip` names.
-function _direct_analysis!(dest, src, ks, scale, skip)
-    nd = length(ks); ns = FTB.full_size(ks); ms = FTB.spectral_size(ks)
-    FT = real(eltype(dest))
-    @inbounds for spec_I in CartesianIndices(ms)
-        if skip(spec_I)
-            dest[spec_I] = zero(eltype(dest))
-            continue
-        end
-        val = zero(complex(FT))
-        for phys_I in CartesianIndices(ns)
-            phase = zero(FT)
-            for d in 1:nd
-                phase += FT(2π) * FTB.mode_frequency(ks[d], spec_I[d]) *
-                         FT(phys_I[d] - 1) / FT(ns[d])
-            end
-            val += src[phys_I] * exp(-im * phase)
-        end
-        dest[spec_I] = val * scale
-    end
-    return dest
 end
 
 # ---------------------------------------------------------------------------
@@ -255,10 +217,7 @@ function _padded_direct_synth!(pg, dest, src_hat, ncomp::Int)
     nd = length(pg.ks); Ms = FTB.full_size(pg.ks)
     for j in 1:ncomp
         FTB.padded_embed!(pg.spec1, _component(src_hat, j), pg.maps)
-        dj = selectdim(dest, nd + 1, j)
-        for x in CartesianIndices(Ms)
-            dj[x] = _direct_synth(pg.spec, pg.ks, x, false, I -> true)
-        end
+        _direct_synthesis!(selectdim(dest, nd + 1, j), pg.spec, pg.ks, Ms, false, nothing, 0)
     end
     return dest
 end
@@ -275,10 +234,7 @@ function _padded_advection_direct!(pg, N̂, advected_hat, nd::Int)
         fill!(nc, zero(FT))
         FTB.padded_embed!(pg.spec1, _component(advected_hat, c), pg.maps)
         for j in 1:nd
-            kdj = pg.kd[j]
-            for x in CartesianIndices(Ms)
-                pg.g_phys[x] = _direct_synth(pg.spec, pg.ks, x, false, I -> im * kdj[I[j]])
-            end
+            _direct_synthesis!(pg.g_phys, pg.spec, pg.ks, Ms, false, pg.kd[j], j)
             nc .+= selectdim(pg.u_phys, nd + 1, j) .* pg.g_phys
         end
     end
@@ -288,30 +244,67 @@ end
 # Every component of `pg.n_phys` analysed on the padded grid, divided by its point count and returned to
 # the caller's grid in `N̂` (`FlowTransformBindings.padded_truncate!`).
 function _padded_direct_forward!(pg, N̂, nd::Int)
+    Ms = FTB.full_size(pg.ks)
     for c in 1:size(N̂, nd + 1)
-        _direct_analysis!(pg.spec, selectdim(pg.n_phys, nd + 1, c), pg.ks, pg.invM, I -> false)
+        _direct_analysis!(pg.spec, selectdim(pg.n_phys, nd + 1, c), pg.ks, Ms, pg.invM, false)
         FTB.padded_truncate!(_component(N̂, c), pg.spec1, pg.maps)
     end
     return N̂
 end
 
-# Synthesis of one component at one physical point, with `kfac` multiplying each mode's coefficient. On a
-# half layout a stored mode stands for its unstored conjugate too, which `mode_fold` counts, so the real
-# part of the stored sum is the sum over the full spectrum.
-@inline function _direct_synth(û_c, ks, phys_I, truncate::Bool, kfac)
-    nd = length(ks); ns = FTB.full_size(ks); ms = FTB.spectral_size(ks)
-    FT = real(eltype(û_c))
-    val = zero(complex(FT))
-    @inbounds for spec_I in CartesianIndices(ms)
-        truncate && _is_dealiased(ks, spec_I) && continue
-        phase = zero(FT)
-        for d in 1:nd
-            phase += FT(2π) * FTB.mode_frequency(ks[d], spec_I[d]) *
-                     FT(phys_I[d] - 1) / FT(ns[d])
-        end
-        val += FTB.mode_fold(ks, spec_I) * kfac(spec_I) * û_c[spec_I] * exp(im * phase)
+# ---------------------------------------------------------------------------
+# Direct sums. Each output value is one sum over the input grid, and a broadcast over the output indices
+# writes them all, so the sums run on host and device arrays alike. With `û = fft(u)/Nᵈ`, synthesis is
+# `u(x) = Σ_k û(k) e^{ik·x}` and analysis `û(k) = (1/Nᵈ) Σ_x u(x) e^{-ik·x}`.
+# ---------------------------------------------------------------------------
+
+# The axes of `ks` as wavenumber axes, values a kernel holds; a plain vector is the full axis of its length.
+_sum_axes(ks::Tuple) = map(_sum_axis, ks)
+_sum_axis(a::FTB.AbstractWavenumberAxis) = a
+_sum_axis(a::AbstractVector) = FTB.FFTAxis(length(a), length(a) == 1 ? zero(eltype(a)) : a[2] - a[1])
+
+# `k·x` of mode `k` at point `x` of the grid `ns`, `x_d` in units of `2π/n_d`.
+@inline _phase(axes, k, x, ns, ::Type{FT}) where {FT} =
+    sum(map((a, kd, xd, n) -> FT(2π) * FTB.mode_frequency(a, kd) * FT(xd - 1) / FT(n), axes, Tuple(k), Tuple(x), ns))
+
+# The factor on mode `k`'s coefficient: one, or `i k_j` with `kj` axis `j`'s derivative wavenumbers laid
+# along that axis.
+@inline _mode_factor(::Nothing, _, _) = true
+@inline _mode_factor(kj::AbstractArray, k, j) = im * kj[k[j]]
+
+# `Re Σ_k w(k) f(k) src[k] e^{ik·x}` over the stored modes, `w` the Hermitian weight (`mode_fold`) and `f`
+# the factor of `kj`, skipping the modes past the 2/3 cutoff when `truncate`. On a half layout a stored mode
+# stands for its conjugate too, so the real part of the weighted sum is the full-spectrum sum.
+@inline function _synthesis_point(x, src, axes, ns, truncate::Bool, kj, j::Int)
+    FT = real(eltype(src))
+    acc = zero(complex(FT))
+    @inbounds for k in CartesianIndices(map(length, axes))
+        truncate && FTB.is_dealiased(axes, k) && continue
+        acc += FTB.mode_fold(axes, k) * _mode_factor(kj, k, j) * src[k] * cis(_phase(axes, k, x, ns, FT))
     end
-    return real(val)
+    return real(acc)
+end
+
+# `scale Σ_x src[x] e^{-ik·x}` at mode `k`, zero past the 2/3 cutoff when `truncate`.
+@inline function _analysis_point(k, src, axes, ns, scale::FT, truncate::Bool) where {FT}
+    truncate && FTB.is_dealiased(axes, k) && return zero(complex(FT))
+    acc = zero(complex(FT))
+    @inbounds for x in CartesianIndices(ns)
+        acc += src[x] * cis(-_phase(axes, k, x, ns, FT))
+    end
+    return acc * scale
+end
+
+# `dest[x] = _synthesis_point(x, …)` at every point of the grid `ns`.
+function _direct_synthesis!(dest, src, axes, ns, truncate::Bool, kj, j::Int)
+    dest .= (x -> _synthesis_point(x, src, axes, ns, truncate, kj, j)).(CartesianIndices(ns))
+    return dest
+end
+
+# `dest[k] = _analysis_point(k, …)` at every mode of `axes`, from the values `src` on the grid `ns`.
+function _direct_analysis!(dest, src, axes, ns, scale, truncate::Bool)
+    dest .= (k -> _analysis_point(k, src, axes, ns, scale, truncate)).(CartesianIndices(map(length, axes)))
+    return dest
 end
 
 """
@@ -355,7 +348,7 @@ function compute_rotational_term!(
     nd in (2, 3) || throw(ArgumentError("the rotational form ω × u is two- or three-dimensional; got nd=$nd."))
     (size(velocity_hat, nd + 1) == nd && size(vortex_hat, nd + 1) == nd && size(ws.N̂, nd + 1) == nd) ||
         throw(DimensionMismatch("the rotational form takes $nd-component fields and a $nd-component workspace."))
-    _compute_rotational_term!(ws, velocity_hat, vortex_hat, ks, _checked_transform(transform, velocity_hat), dealiasing)
+    _compute_rotational_term!(ws, velocity_hat, vortex_hat, ks, Types.resolve_transform(transform), dealiasing)
     return ws.N̂
 end
 
@@ -372,28 +365,25 @@ _compute_rotational_term!(ws, u, v, ks, ::SpectralBackends.FFTSpectralBackend, :
 _compute_rotational_term!(ws, u, v, ks, ::SpectralBackends.FFTSpectralBackend, ::Types.PaddedThreeHalves) =
     _rotational_term_padded_fft!(ws, u, v, ks)
 
-# `ω̂ = i k × v̂` into `out` by a host loop over the modes, with each axis's derivative wavenumber.
-function _curl_hat_direct!(out, v, ks)
-    ms = FTB.spectral_size(ks)
-    @inbounds for I in CartesianIndices(ms)
-        kx = FTB.derivative_wavenumber(ks[1], I[1])
-        ky = FTB.derivative_wavenumber(ks[2], I[2])
-        kz = FTB.derivative_wavenumber(ks[3], I[3])
-        out[I, 1] = im * (ky * v[I, 3] - kz * v[I, 2])
-        out[I, 2] = im * (kz * v[I, 1] - kx * v[I, 3])
-        out[I, 3] = im * (kx * v[I, 2] - ky * v[I, 1])
-    end
+# `ω̂ = i k × v̂` into `out`, with the per-axis derivative wavenumbers `kg` (zero at an even axis's
+# Nyquist slot) laid along their axes.
+function _curl_hat!(out, v, kg)
+    d = ndims(out)
+    v1 = selectdim(v, d, 1); v2 = selectdim(v, d, 2); v3 = selectdim(v, d, 3)
+    o1 = selectdim(out, d, 1); o2 = selectdim(out, d, 2); o3 = selectdim(out, d, 3)
+    k1 = kg[1]; k2 = kg[2]; k3 = kg[3]
+    @. o1 = im * (k2 * v3 - k3 * v2)
+    @. o2 = im * (k3 * v1 - k1 * v3)
+    @. o3 = im * (k1 * v2 - k2 * v1)
     return out
 end
 
-# The 2-D vorticity `ω̂ = i(k₁ v̂₂ − k₂ v̂₁)` into component 1 of `out` by a host loop over the modes.
-function _curl2_hat_direct!(out, v, ks)
-    ms = FTB.spectral_size(ks)
-    @inbounds for I in CartesianIndices(ms)
-        k1 = FTB.derivative_wavenumber(ks[1], I[1])
-        k2 = FTB.derivative_wavenumber(ks[2], I[2])
-        out[I, 1] = im * (k1 * v[I, 2] - k2 * v[I, 1])
-    end
+# The 2-D vorticity `ω̂ = i(k₁ v̂₂ − k₂ v̂₁)` into component 1 of `out`, with the derivative wavenumbers `kg`.
+function _curl2_hat!(out, v, kg)
+    d = ndims(out)
+    v1 = selectdim(v, d, 1); v2 = selectdim(v, d, 2); o1 = selectdim(out, d, 1)
+    k1 = kg[1]; k2 = kg[2]
+    @. o1 = im * (k1 * v2 - k2 * v1)
     return out
 end
 
@@ -434,7 +424,7 @@ end
 # ω̂ into `ws.N̂`, then ω into `ws.N_phys` and u into `ws.u_phys`; `ws.N̂` is overwritten by the forward
 # transform of `ω × u` at the end.
 function _rotational_term_direct!(ws, velocity_hat, vortex_hat, ks::NTuple{3,Any}, truncate::Bool)
-    _curl_hat_direct!(ws.N̂, vortex_hat, ks)
+    _curl_hat!(ws.N̂, vortex_hat, ws.operators.kd)
     _direct_synth_into!(ws.N_phys, ws.N̂, ks, 3, truncate)
     _direct_synth_into!(ws.u_phys, velocity_hat, ks, 3, truncate)
     _cross_in_place!(ws.N_phys, ws.u_phys, ws.g_phys)
@@ -442,7 +432,7 @@ function _rotational_term_direct!(ws, velocity_hat, vortex_hat, ks::NTuple{3,Any
 end
 
 function _rotational_term_direct!(ws, velocity_hat, vortex_hat, ks::NTuple{2,Any}, truncate::Bool)
-    _curl2_hat_direct!(ws.N̂, vortex_hat, ks)
+    _curl2_hat!(ws.N̂, vortex_hat, ws.operators.kd)
     _direct_synth_into!(ws.N_phys, ws.N̂, ks, 1, truncate)
     _direct_synth_into!(ws.u_phys, velocity_hat, ks, 2, truncate)
     _cross2_in_place!(ws.N_phys, ws.u_phys)
@@ -451,18 +441,18 @@ end
 
 # The same on the padded grid: ω̂ on the caller's grid, both fields embedded and synthesised on the
 # padded grid, the product formed there and returned to the caller's grid.
-function _rotational_term_padded_direct!(ws, velocity_hat, vortex_hat, ks::NTuple{3,Any})
+function _rotational_term_padded_direct!(ws, velocity_hat, vortex_hat, ::NTuple{3,Any})
     pg = _require_pad(ws.pad)
-    _curl_hat_direct!(ws.N̂, vortex_hat, ks)
+    _curl_hat!(ws.N̂, vortex_hat, ws.operators.kd)
     _padded_direct_synth!(pg, pg.n_phys, ws.N̂, 3)
     _padded_direct_synth!(pg, pg.u_phys, velocity_hat, 3)
     _cross_in_place!(pg.n_phys, pg.u_phys, pg.g_phys)
     return _padded_direct_forward!(pg, ws.N̂, 3)
 end
 
-function _rotational_term_padded_direct!(ws, velocity_hat, vortex_hat, ks::NTuple{2,Any})
+function _rotational_term_padded_direct!(ws, velocity_hat, vortex_hat, ::NTuple{2,Any})
     pg = _require_pad(ws.pad)
-    _curl2_hat_direct!(ws.N̂, vortex_hat, ks)
+    _curl2_hat!(ws.N̂, vortex_hat, ws.operators.kd)
     _padded_direct_synth!(pg, pg.n_phys, ws.N̂, 1)
     _padded_direct_synth!(pg, pg.u_phys, velocity_hat, 2)
     _cross2_in_place!(pg.n_phys, pg.u_phys)
@@ -484,21 +474,17 @@ The package convention is `û = fft(u)/Nᵈ`, so synthesis `u(x) = Σ_k û(k) e^
 inverse and analysis `û(k) = (1/Nᵈ) Σ_x u(x) e^{-ik·x}`; `T(k) = Re{û*·N̂}` is then the physical transfer.
 """
 function _advection_direct!(ws::Workspaces.NonlinearTermWorkspace, advected_hat, ks, truncate::Bool)
-    nd = length(ks)
-    ns = FTB.full_size(ks)
-    M  = size(advected_hat, nd + 1)
+    nd = length(ks); axes = _sum_axes(ks); ns = FTB.full_size(ks)
     FT = real(eltype(advected_hat))
-    for comp in 1:M
+    # The derivative wavenumbers of the FFT engine: the grid derivative along an axis vanishes at its
+    # Nyquist mode.
+    kd = ws.operators.kd
+    for comp in 1:size(advected_hat, nd + 1)
         f̂_c = selectdim(advected_hat, nd + 1, comp)
         Nc  = selectdim(ws.N_phys, nd + 1, comp)
         fill!(Nc, zero(FT))
         for grad_d in 1:nd
-            # `derivative_wavenumber`, matching the FFT engine: the grid derivative along `grad_d`
-            # vanishes at that axis's Nyquist mode.
-            kfac = I -> im * FT(FTB.derivative_wavenumber(ks[grad_d], I[grad_d]))
-            for phys_I in CartesianIndices(ns)
-                ws.g_phys[phys_I] = _direct_synth(f̂_c, ks, phys_I, truncate, kfac)
-            end
+            _direct_synthesis!(ws.g_phys, f̂_c, axes, ns, truncate, kd[grad_d], grad_d)
             Nc .+= selectdim(ws.u_phys, nd + 1, grad_d) .* ws.g_phys
         end
     end

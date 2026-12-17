@@ -6,6 +6,7 @@ using MPI: MPI
 using FFTW: FFTW
 using Random: Random
 using NonuniformFFTs: NonuniformFFTs
+using NUFSHT: NUFSHT
 using CoarseGrainingEnergyFluxes: CoarseGrainingEnergyFluxes
 using HelmholtzDecomposition: HelmholtzDecomposition
 using FlowInvariantTransfer: FlowInvariantTransfer as FIT
@@ -102,6 +103,24 @@ nkw = (; transform = FTB.NonuniformFFTsBackend(), Ls = (L, L))
 ncS = FIT.nufft_coarse_graining_flux_batch(vf, (cx, cy), 0.8, filt, (12, 12); nkw..., execution = Ser)
 ncM = FIT.nufft_coarse_graining_flux_batch(vf, (cx, cy), 0.8, filt, (12, 12); nkw..., execution = MPIb)
 check(same((r.flux_field for r in ncM), (r.flux_field for r in ncS)), "scattered coarse-graining batch")
+
+# 5. One spherical field on `MPIBackend`: the ranks divide the points' fit, every rank ending with the serial transfer.
+ls = 6; Ms = 8 * (2ls + 1)^2
+ga = π * (3 - sqrt(5))
+θs = acos.([1 - 2 * (k + 0.5) / Ms for k in 0:(Ms - 1)]); φs = mod.(ga .* (0:(Ms - 1)), 2π)
+# A real field band-limited at `ls` with random coefficients, identical on every rank, whose triads transfer energy.
+rngs = Random.MersenneTwister(500)
+Cs = zeros(ComplexF64, ls + 1, 2ls + 1)
+for l in 1:ls, m in -l:l
+    Cs[NUFSHT.spin_coeff_index(l, m, ls)] = (randn(rngs) + im * randn(rngs)) / (l + 1)
+end
+ps = NUFSHT.make_spin_plan(ComplexF64, θs, φs, ls, 0; tol = 1e-12)
+fs = zeros(ComplexF64, Ms); NUFSHT.nusht_type2_spin!(fs, Cs, ps); NUFSHT.close!(ps)
+ζs = real.(fs)
+skw = (; lmax = ls, tol = 1e-12, rtol = 1e-12)
+spS = FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), ζs, (θs, φs); skw..., execution = Ser)
+spM = FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(), ζs, (θs, φs); skw..., execution = MPIb)
+check(isapprox(spM.energy_transfer, spS.energy_transfer; rtol = 1e-9), "scattered spherical transfer")
 
 MPI.Barrier(comm)
 if rank == 0

@@ -15,11 +15,9 @@ _evaluate(C, s, plans, n::Int) =
     FTB.with_fasttransforms_threads(() -> FSH.spinsph_evaluate(C, s; cache = plans), n)
 
 # FastTransforms' thread count for `execution`: one on `SerialBackend()`, `Threads.nthreads()` on
-# `ThreadedBackend()`. The regular-grid transfer runs on the host and refuses every other backend.
-function _fsh_threads(execution::ComputationalBackends.AbstractExecutionBackend)
-    FIT.Spherical._validate_spherical_backends(nothing, execution, :regular)
-    return FIT._library_threads(FIT.Types.resolve_execution(execution))
-end
+# `ThreadedBackend()`, and a process backend's on the calling process's own backend.
+_fsh_threads(execution::ComputationalBackends.AbstractExecutionBackend) =
+    FIT._library_threads(FIT.Spherical._fsh_execution(FIT.Types.resolve_execution(execution)))
 
 # The spin-0 and spin-1 transforms' plans on the grids of `N` colatitudes for each `N` in `Ns`, built
 # by one transform and one evaluation of a zero field each; every spin transform here reads them.
@@ -106,10 +104,9 @@ function FIT.Spherical.calculate_spherical_transfer!(
     a = ws.radius
     n = ws.nthreads
 
-    # ζ̂_lm (real spinsph(0) layout). FSH's real spin transform takes any `AbstractMatrix{Float64}` and
-    # widens internally, so a Float64 input goes straight in.
-    Cζ0 = _transform(vorticity isa AbstractMatrix{Float64} ? vorticity : Matrix{Float64}(vorticity), 0,
-                     ws.plans, n)
+    # ζ̂_lm (real spinsph(0) layout). FSH's real spin transform takes any host `AbstractMatrix{Float64}` and
+    # widens internally, so such an input goes straight in.
+    Cζ0 = _transform(FIT.Spherical._host_matrix(vorticity), 0, ws.plans, n)
 
     # Embed into the (dealiased) work grid, recovering ψ = ∇⁻²ζ mode-by-mode. Reuses ws.Cζ/ws.Cψ.
     fill!(ws.Cζ, 0.0)
@@ -159,8 +156,9 @@ so the retained transfers `l ≤ lmax` are alias-free and conserve `Σ_l T_E = �
 precision. `dealias=false` computes on the native grid (aliased; conservation only for fields
 band-limited well below `lmax`). `transform`, when given, must be
 `SpectralBackends.FSHTSpectralBackend()`. `execution = ThreadedBackend()` runs the spherical-harmonic
-transforms on `Threads.nthreads()` threads, `SerialBackend()` on one. Requires
-`using FastSphericalHarmonics`.
+transforms on `Threads.nthreads()` threads, `SerialBackend()` on one, and a process backend on the calling
+process's own backend. FastSphericalHarmonics has no device implementation, so under a `GPUBackend` the transforms
+run on one host thread, a device field copied to the host. Requires `using FastSphericalHarmonics`.
 """
 function FIT.calculate_energy_transfer(
     method::FIT.Types.SphericalTransferMethod,
@@ -169,15 +167,22 @@ function FIT.calculate_energy_transfer(
     transform = nothing,
     execution::ComputationalBackends.AbstractExecutionBackend = ComputationalBackends.AutoBackend(),
 )
-    FIT.Spherical._validate_spherical_backends(transform, execution, :regular)
+    exec = FIT.Spherical._spherical_execution(transform, execution, :regular)
     Nθ, Nφ = size(vorticity)
     Nφ == 2Nθ - 1 || throw(ArgumentError(
         "vorticity must lie on the FastSphericalHarmonics grid of size (lmax+1, 2lmax+1); got $((Nθ, Nφ))."))
     ws = FIT.Spherical.SphericalTransferWorkspace(float(eltype(vorticity)), Nθ - 1;
                                                   radius = float(method.radius), dealias = dealias,
-                                                  execution = execution)
-    return FIT.Spherical.calculate_spherical_transfer!(ws, vorticity)
+                                                  execution = exec)
+    try
+        return FIT.Spherical.calculate_spherical_transfer!(ws, vorticity)
+    finally
+        FIT.close!(ws)
+    end
 end
+
+FIT.close!(ws::FIT.Spherical.SphericalTransferWorkspace) = ws
+FIT.close!(ws::FIT.Spherical.DivergentSphericalTransferWorkspace) = ws
 
 # ---------------------------------------------------------------------------
 # Divergent horizontal-KE spectral transfer on the regular grid (full rotational + divergent flow),
@@ -271,6 +276,7 @@ function FIT.calculate_divergent_spherical_transfer!(
     lmax = ws.lmax; a = ws.radius
     (size(u_θ) == (lmax + 1, 2lmax + 1) && size(u_φ) == (lmax + 1, 2lmax + 1)) || throw(ArgumentError(
         "velocity component sizes $((size(u_θ), size(u_φ))) do not match the workspace lmax=$lmax grid (lmax+1, 2lmax+1)."))
+    u_θ = FIT.Spherical._host_matrix(u_θ); u_φ = FIT.Spherical._host_matrix(u_φ)
 
     P = ws.plans; n = ws.nthreads
     a₊ = _transform(ComplexF64.(u_θ .+ im .* u_φ), 1, P, n)        # spin+1 velocity coefficients (lmax)
@@ -355,7 +361,8 @@ regular colatitude–longitude grid, from the horizontal velocity `(u_θ, u_φ)`
 grid — each `size == (lmax+1, 2lmax+1)`. Returns a [`DivergentSphericalTransferResult`](@ref) in the
 field's float type, the transforms running in `Float64`. The advection is dealiased at degree `2·lmax`
 (`dealias=false` skips it). `execution = ThreadedBackend()` runs the transforms on
-`Threads.nthreads()` threads. Requires `using FastSphericalHarmonics`.
+`Threads.nthreads()` threads; a process backend and a `GPUBackend` run as for the barotropic method. Requires
+`using FastSphericalHarmonics`.
 """
 function FIT.calculate_energy_transfer(
     method::FIT.Types.DivergentSphericalTransferMethod,
@@ -364,7 +371,7 @@ function FIT.calculate_energy_transfer(
     transform = nothing,
     execution::ComputationalBackends.AbstractExecutionBackend = ComputationalBackends.AutoBackend(),
 )
-    FIT.Spherical._validate_spherical_backends(transform, execution, :regular)
+    exec = FIT.Spherical._spherical_execution(transform, execution, :regular)
     u_θ, u_φ = velocity
     size(u_θ) == size(u_φ) || throw(ArgumentError(
         "velocity components must have equal size; got $((size(u_θ), size(u_φ)))."))
@@ -373,8 +380,12 @@ function FIT.calculate_energy_transfer(
         "velocity must lie on the FastSphericalHarmonics grid of size (lmax+1, 2lmax+1); got $((Nθ, Nφ))."))
     ws = FIT.Spherical.DivergentSphericalTransferWorkspace(float(promote_type(eltype(u_θ), eltype(u_φ))), Nθ - 1;
                                                            radius = float(method.radius), dealias = dealias,
-                                                           enstrophy = method.enstrophy, execution = execution)
-    return FIT.calculate_divergent_spherical_transfer!(ws, u_θ, u_φ)
+                                                           enstrophy = method.enstrophy, execution = exec)
+    try
+        return FIT.calculate_divergent_spherical_transfer!(ws, u_θ, u_φ)
+    finally
+        FIT.close!(ws)
+    end
 end
 
 end # module FlowInvariantTransferFSHExt

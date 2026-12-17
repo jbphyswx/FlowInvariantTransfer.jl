@@ -59,11 +59,11 @@ function _check_analysis(M::Integer, ::Integer, qw::AbstractVector, w)
     return nothing
 end
 
-# The operator a field is fitted on: `plan`, or `plan` under the point weights `w`, whose fit minimizes
-# `Σⱼ wⱼ |(A c − f)ⱼ|²`. `w` is copied into the plan's memory.
-_fit_operator(plan, ::Nothing, ::Type) = plan
-_fit_operator(plan, w::AbstractVector, ::Type{FT}) where {FT} =
-    FTB.RangeWeighted(plan, copyto!(similar(NUFSHT.allocate_coefficients(plan), FT, length(w)), FT.(w)))
+# A fit's point weights `w`, its fit minimizing `Σⱼ wⱼ |(A c − f)ⱼ|²`, in the plan's memory; `nothing` for the
+# unweighted fit.
+_fit_weights(_, ::Nothing, ::Type) = nothing
+_fit_weights(plan, w::AbstractVector, ::Type{FT}) where {FT} =
+    copyto!(similar(NUFSHT.allocate_coefficients(plan), FT, length(w)), FT.(w))
 
 function FIT.Spherical.ScatteredSphericalTransferWorkspace(
     ::Type{FT},
@@ -99,9 +99,10 @@ function _barotropic_workspace(plan0, ::Type{FT}, M, lmax, exec;
     CT = Complex{FT}
     θg, φg, wq = _gauss_grid(_grid_degree(lmax, dealias), FT)
     Mg = length(wq)
+    gexec = FIT.Spherical._grid_execution(exec)
     grid1 = NUFSHT.make_spin_plan(CT, θg, φg, lmax, 1, NUFSHT.TensorProduct();
-                                  ntrans = 2, directions = NUFSHT.SynthesisOnly(), execution = exec)
-    grid0 = NUFSHT.make_spin_plan(FT, θg, φg, lmax, 0, NUFSHT.TensorProduct(); execution = exec)
+                                  ntrans = 2, directions = NUFSHT.SynthesisOnly(), execution = gexec)
+    grid0 = NUFSHT.make_spin_plan(FT, θg, φg, lmax, 0, NUFSHT.TensorProduct(); execution = gexec)
 
     # Every buffer lives in the plans' memory, which `allocate_coefficients` allocates in.
     mem = NUFSHT.allocate_coefficients(plan0)
@@ -126,10 +127,9 @@ function _barotropic_workspace(plan0, ::Type{FT}, M, lmax, exec;
         zeros(FT, lmax + 1), zeros(FT, lmax + 1), nothing)
 
     qw = quadrature_weights === nothing ? nothing : copyto!(similar(mem, FT, M), FT.(quadrature_weights))
-    fit0 = _fit_operator(plan0, weights, FT)
-
     return FIT.Spherical.ScatteredSphericalTransferWorkspace(
-        plan0, fit0, grid1, grid0, _fit_workspace(qw, fit0), ζ_lm, ψ_lm, A_lm, ðc, Gg, fr, Jg, gw,
+        plan0, _fit_weights(plan0, weights, FT), grid1, grid0, _fit_workspace(qw, plan0, exec), ζ_lm, ψ_lm, A_lm, ðc,
+        Gg, fr, Jg, gw,
         ladl, invll1, Pr, Tcol, qw, result, FT(radius), Int(lmax), _default_rtol(rtol, tol, FT), Int(maxiter))
 end
 
@@ -166,9 +166,11 @@ function FIT.close!(ws::FIT.Spherical.ScatteredSphericalTransferWorkspace)
     return ws
 end
 
-# The LSMR workspace of a fit on `op`; analysis against quadrature weights runs no fit.
-_fit_workspace(::Nothing, op) = FTB.LSMRWorkspace(op)
-_fit_workspace(::AbstractVector, _) = nothing
+# The LSMR workspace a fit on `plan` runs in under `exec`: the workers of a plan divided among processes hold their
+# own, and analysis against quadrature weights runs no fit.
+_fit_workspace(::Nothing, plan, ::ComputationalBackends.AbstractExecutionBackend) = FTB.LSMRWorkspace(plan)
+_fit_workspace(::Nothing, _, ::ComputationalBackends.AbstractDistributedBackend) = nothing
+_fit_workspace(::AbstractVector, _, _) = nothing
 
 # One plan over the active nodes fits the coefficients, one over every node evaluates them; the defaults
 # are the scattered workspaces'.
@@ -195,7 +197,7 @@ function FIT.Spherical.ActiveSphericalFit(
     try
         pf = NUFSHT.make_spin_plan(FE, θ, φ, lmax, s; tol, execution = exec, nufft)
         try
-            return _active_fit_workspace(pa, pf, FE, active, M, lmax; tol, rtol, maxiter)
+            return _active_fit_workspace(pa, pf, FE, active, M, lmax, exec; tol, rtol, maxiter)
         catch
             NUFSHT.close!(pf)
             rethrow()
@@ -206,7 +208,7 @@ function FIT.Spherical.ActiveSphericalFit(
     end
 end
 
-function _active_fit_workspace(pa, pf, ::Type{FE}, active, M, lmax; tol, rtol, maxiter) where {FE}
+function _active_fit_workspace(pa, pf, ::Type{FE}, active, M, lmax, exec; tol, rtol, maxiter) where {FE}
     FT = real(FE)
     CT = Complex{FT}
     mem = NUFSHT.allocate_coefficients(pa)
@@ -214,7 +216,7 @@ function _active_fit_workspace(pa, pf, ::Type{FE}, active, M, lmax; tol, rtol, m
     f = similar(mem, FE, length(active))
     out = similar(mem, FE, M)
     indices = copyto!(similar(mem, Int, length(active)), active)
-    return FIT.Spherical.ActiveSphericalFit(pa, pf, C, f, out, indices, FTB.LSMRWorkspace(pa),
+    return FIT.Spherical.ActiveSphericalFit(pa, pf, C, f, out, indices, _fit_workspace(nothing, pa, exec),
         _default_rtol(rtol, tol, FT), Int(maxiter))
 end
 
@@ -244,18 +246,15 @@ function FIT.Spherical.active_fit(values::AbstractVector, s::Integer, coords::Tu
     end
 end
 
-# The spin-weighted coefficients of `f` at the plan's nodes, into `C`: the quadrature `Σⱼ wⱼ fⱼ conj(ₛYℓm(xⱼ))`
-# with the weights `qw`, which fits nothing and returns `nothing`; else the least-squares fit in the LSMR
-# workspace `lsmr`, on a `RangeWeighted` operator the weighted fit, returning its outcome with the residual in
-# `rtol`'s float type.
-function _analyze!(C, f, plan, qw::AbstractVector, _lsmr; rtol, maxiter)
+# The spin-weighted coefficients of `f` at the plan's nodes, into `C`: the quadrature `Σⱼ qⱼ fⱼ conj(ₛYℓm(xⱼ))`
+# with the weights `qw`, which fits nothing and returns `nothing`; else the least-squares fit under the point
+# weights `w` in the LSMR workspace `lsmr`, returning its outcome with the residual in `rtol`'s float type.
+function _analyze!(C, f, plan, _, qw::AbstractVector, _; rtol, maxiter)
     NUFSHT.nusht_analyze!(C, f, plan; weights = qw)
     return nothing
 end
-_analyze!(C, f, plan, ::Nothing, lsmr; rtol, maxiter) =
-    _fit_outcome(NUFSHT.nusht_analyze!(C, f, plan; ws = lsmr, rtol = rtol, maxiter = maxiter), rtol)
-_analyze!(C, f, op::FTB.RangeWeighted, ::Nothing, lsmr; rtol, maxiter) =
-    _fit_outcome(NUFSHT.nusht_solve_spin!(C, f, op; ws = lsmr, rtol = rtol, maxiter = maxiter), rtol)
+_analyze!(C, f, plan, w, ::Nothing, lsmr; rtol, maxiter) =
+    _fit_outcome(NUFSHT.nusht_solve_spin!(C, f, plan; ws = lsmr, weights = w, rtol = rtol, maxiter = maxiter), rtol)
 
 _fit_outcome(r, ::T) where {T<:AbstractFloat} = FTB.SolverResult{T}(r.converged, r.iterations, T(r.residual))
 
@@ -272,7 +271,7 @@ function FIT.Spherical.calculate_spherical_transfer!(
     # Fit ζ → spin-0 coefficients (points preset in plan0).
     copyto!(ws.fr, vorticity)
     fill!(ws.ζ_lm, zero(CT))
-    fit = _analyze!(ws.ζ_lm, ws.fr, ws.fit0, ws.qw, ws.lsmr0; rtol = ws.rtol, maxiter = ws.maxiter)
+    fit = _analyze!(ws.ζ_lm, ws.fr, ws.plan0, ws.weights0, ws.qw, ws.lsmr0; rtol = ws.rtol, maxiter = ws.maxiter)
 
     # ψ = ∇⁻²ζ and the eth ladder → spin-1 gradient coefficients, as row-broadcasts over the
     # (degree = row, m = column) coefficient matrices — device-generic, no scalar indexing. The ℓ=0 row
@@ -299,6 +298,12 @@ function FIT.Spherical.calculate_spherical_transfer!(
     cumsum!(ws.result.enstrophy_flux, ws.result.enstrophy_transfer)
     return FIT.Spherical.with_fit(ws.result, fit)
 end
+
+# A field on a tensor-product grid as an array `(length(θ), length(φ))`, FastSphericalHarmonics' layout on its own
+# nodes, whose column-major order is the plan's.
+FIT.Spherical.calculate_spherical_transfer!(ws::FIT.Spherical.ScatteredSphericalTransferWorkspace,
+                                            vorticity::AbstractMatrix{<:Real}) =
+    FIT.Spherical.calculate_spherical_transfer!(ws, vec(vorticity))
 
 """
     calculate_energy_transfer(method::SphericalTransferMethod, vorticity::AbstractVector,
@@ -343,14 +348,14 @@ function FIT.calculate_energy_transfer(
     nufft::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
     execution::ComputationalBackends.AbstractExecutionBackend = ComputationalBackends.AutoBackend(),
 )
-    FIT.Spherical._validate_spherical_backends(transform, execution, :scattered)
+    exec = FIT.Spherical._spherical_execution(transform, execution, :scattered)
     M = length(vorticity)
     (length(coords[1]) == M && length(coords[2]) == M) || throw(ArgumentError(
         "vorticity and both coordinate vectors must have equal length; got $((M, length(coords[1]), length(coords[2])))."))
     ws = FIT.Spherical.ScatteredSphericalTransferWorkspace(
         float(eltype(vorticity)), coords, lmax; radius = float(method.radius), dealias = dealias,
         tol = tol, rtol = rtol, maxiter = maxiter,
-        quadrature_weights = quadrature_weights, weights = weights, nufft = nufft, execution = execution)
+        quadrature_weights = quadrature_weights, weights = weights, nufft = nufft, execution = exec)
     try
         return FIT.Spherical.calculate_spherical_transfer!(ws, vorticity)
     finally
@@ -413,8 +418,9 @@ function _divergent_workspace(planp, ::Type{FT}, M, lmax, exec, enstrophy;
     CT = Complex{FT}
     θg, φg, wq = _gauss_grid(_grid_degree(lmax, dealias), FT)
     Mg = length(wq)
-    gridp = NUFSHT.make_spin_plan(CT, θg, φg, lmax, 1, NUFSHT.TensorProduct(); execution = exec)
-    grid0 = NUFSHT.make_spin_plan(CT, θg, φg, lmax, 0, NUFSHT.TensorProduct(); execution = exec)
+    gexec = FIT.Spherical._grid_execution(exec)
+    gridp = NUFSHT.make_spin_plan(CT, θg, φg, lmax, 1, NUFSHT.TensorProduct(); execution = gexec)
+    grid0 = NUFSHT.make_spin_plan(CT, θg, φg, lmax, 0, NUFSHT.TensorProduct(); execution = gexec)
 
     # Every buffer lives in the plans' memory, which `allocate_coefficients` allocates in.
     mem = NUFSHT.allocate_coefficients(planp)
@@ -437,10 +443,8 @@ function _divergent_workspace(planp, ::Type{FT}, M, lmax, exec, enstrophy;
     result = FIT.Spherical._divergent_result(FT, lmax, enstrophy)
 
     qw = quadrature_weights === nothing ? nothing : copyto!(similar(mem, FT, M), FT.(quadrature_weights))
-    fitp = _fit_operator(planp, weights, FT)
-
     return FIT.Spherical.ScatteredDivergentSphericalTransferWorkspace(
-        planp, fitp, gridp, grid0, _fit_workspace(qw, fitp),
+        planp, _fit_weights(planp, weights, FT), gridp, grid0, _fit_workspace(qw, planp, exec),
         ap, am, sym, anti, wc, Khat, Ahat, Zhat, Up, uθ, uφ, Ug, wg, Bg, Kg, gw, ladl, msign, Pr, Tcol, qw, result,
         FT(radius), Int(lmax), _default_rtol(rtol, tol, FT), Int(maxiter))
 end
@@ -470,7 +474,7 @@ function FIT.calculate_divergent_spherical_transfer!(
     uθ = copyto!(ws.uθ, u_θ); uφ = copyto!(ws.uφ, u_φ)
     @. ws.Up = uθ + im * uφ
     fill!(ws.ap, zero(CT))
-    fit = _analyze!(ws.ap, ws.Up, ws.fitp, ws.qw, ws.lsmrp; rtol = ws.rtol, maxiter = ws.maxiter)
+    fit = _analyze!(ws.ap, ws.Up, ws.planp, ws.weightsp, ws.qw, ws.lsmrp; rtol = ws.rtol, maxiter = ws.maxiter)
     @views @. ws.am = ws.msign * conj(ws.ap[:, end:-1:1])
     @. ws.sym  = (ws.ap + ws.am) / 2
     @. ws.anti = (ws.ap - ws.am) / 2
@@ -506,6 +510,11 @@ function FIT.calculate_divergent_spherical_transfer!(
     _enstrophy_split!(ws, ws.result.rotational_enstrophy_transfer)
     return FIT.Spherical.with_fit(FIT.Spherical.divergent_transfer_finalize!(ws.result), fit)
 end
+
+# The velocity on a tensor-product grid as arrays `(length(θ), length(φ))`, as the barotropic field above.
+FIT.calculate_divergent_spherical_transfer!(ws::FIT.Spherical.ScatteredDivergentSphericalTransferWorkspace,
+                                            u_θ::AbstractMatrix{<:Real}, u_φ::AbstractMatrix{<:Real}) =
+    FIT.calculate_divergent_spherical_transfer!(ws, vec(u_θ), vec(u_φ))
 
 # The split: ζU₊^ψ by the rotational velocity, whose spin+1 coefficients are `sym`, projected as ζU₊ is, and
 # ½ζδ = Im(iζ + ½δ)·Re(iζ + ½δ) onto spin 0.
@@ -558,7 +567,7 @@ function FIT.calculate_energy_transfer(
     nufft::SpectralBackends.AbstractSpectralBackend = SpectralBackends.AutoSpectralBackend(),
     execution::ComputationalBackends.AbstractExecutionBackend = ComputationalBackends.AutoBackend(),
 )
-    FIT.Spherical._validate_spherical_backends(transform, execution, :scattered)
+    exec = FIT.Spherical._spherical_execution(transform, execution, :scattered)
     u_θ, u_φ = velocity
     M = length(u_θ)
     (length(u_φ) == M && length(coords[1]) == M && length(coords[2]) == M) || throw(ArgumentError(
@@ -567,7 +576,7 @@ function FIT.calculate_energy_transfer(
     ws = FIT.Spherical.ScatteredDivergentSphericalTransferWorkspace(
         float(eltype(u_θ)), coords, lmax; radius = float(method.radius), dealias = dealias, tol = tol, rtol = rtol,
         maxiter = maxiter, quadrature_weights = quadrature_weights,
-        weights = weights, nufft = nufft, enstrophy = method.enstrophy, execution = execution)
+        weights = weights, nufft = nufft, enstrophy = method.enstrophy, execution = exec)
     try
         return FIT.calculate_divergent_spherical_transfer!(ws, u_θ, u_φ)
     finally

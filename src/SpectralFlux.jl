@@ -93,11 +93,6 @@ function calculate_spectral_flux(
     _check_form(form, velocity_hat, ks, invariant, advecting_hat)
     exec = Types.resolve_execution(execution, velocity_hat)
     velocity_hat, advecting_hat = Types._fields_to_execution(exec, velocity_hat, advecting_hat)
-    # The direct sum scalar-indexes, so a device array is rejected before the workspace build.
-    (transform isa SpectralBackends.DirectSumSpectralBackend && Types._is_device(velocity_hat)) &&
-        throw(ArgumentError(
-            "SpectralBackends.DirectSumSpectralBackend uses scalar-indexed direct sums (a host O(N²ᴰ) reference) and cannot " *
-            "run on device arrays; use transform = SpectralBackends.FFTSpectralBackend() (cuFFT via AbstractFFTs) for the device path."))
     decomposed = Decomposition.decompose_field(decomposition, velocity_hat, ks)
     return _calculate_spectral_flux_decomposed(
         decomposed, velocity_hat, ks, binning, dealiasing, invariant, transform, exec, advecting_hat, geometry,

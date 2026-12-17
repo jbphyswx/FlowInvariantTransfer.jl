@@ -21,6 +21,7 @@ using NonuniformFFTs: NonuniformFFTs           # the scattered NUFFT library
 using FlowTransformBindings: FlowTransformBindings as FTB
 using NUFSHT: NUFSHT
 using ComputationalBackends: ComputationalBackends
+using KernelAbstractions: KernelAbstractions as KA
 using FlowInvariantTransfer: FlowInvariantTransfer as FIT
 
 const _SS = FG.SphericalSampling
@@ -63,6 +64,11 @@ Test.@testset "spherical transfer on a FlowGeometries grid" begin
         Test.@test maximum(abs, ref.energy_transfer) > 1e-10      # the reference carries signal
         Test.@test got.energy_transfer == ref.energy_transfer
         Test.@test got.enstrophy_transfer == ref.enstrophy_transfer
+        # On a device the grid takes NUFSHT's fit over its nodes at `lmax = nlat − 1`, exact for this band-limited field.
+        dev = FIT.calculate_energy_transfer(FIT.Types.SphericalTransferMethod(1.0), ζ_grid, grid;
+                                            execution = ComputationalBackends.GPUBackend(KA.CPU()))
+        Test.@test isapprox(dev.energy_transfer, ref.energy_transfer; rtol = 1e-8)
+        Test.@test isapprox(dev.enstrophy_transfer, ref.enstrophy_transfer; rtol = 1e-8)
     end
 
     Test.@testset "a non-quadrature sampling routes to the scattered path" begin

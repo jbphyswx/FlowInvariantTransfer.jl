@@ -11,31 +11,40 @@ export calculate_spherical_transfer, calculate_spherical_transfer!,
        DivergentSphericalTransferWorkspace, ScatteredDivergentSphericalTransferWorkspace
 
 # ---------------------------------------------------------------------------
-# Backend validation for the spherical transfer (shared by the FSH regular-grid and NUFSHT scattered
-# extensions). The *input sampling* selects the transform: `FSHTSpectralBackend` for a regular
-# colatitude–longitude grid (FastSphericalHarmonics), `NUFSHTSpectralBackend` for scattered points
-# (NUFSHT). An explicit `transform` that disagrees throws, as does an execution backend the path has no
-# method for: serial and threaded on both, a device on scattered points.
+# The execution a spherical transfer runs on (shared by the FSH regular-grid and NUFSHT scattered extensions). The
+# *input sampling* selects the transform: `FSHTSpectralBackend` for a regular colatitude–longitude grid
+# (FastSphericalHarmonics), `NUFSHTSpectralBackend` for scattered points (NUFSHT); an explicit `transform` that
+# disagrees throws. Every execution backend runs both. FastSphericalHarmonics runs on the host, a process backend's
+# on the calling process's and a device's on its host, the device field copied there.
 # ---------------------------------------------------------------------------
 
-# `path` is `:regular` (FSH) or `:scattered` (NUFSHT). An `AutoBackend` is resolved first.
-function _validate_spherical_backends(spectral, execution::ComputationalBackends.AbstractExecutionBackend, path::Symbol)
+# `path` is `:regular` (FSH) or `:scattered` (NUFSHT); returns `execution` resolved.
+function _spherical_execution(spectral, execution::ComputationalBackends.AbstractExecutionBackend, path::Symbol)
     expected = path === :regular ? SpectralBackends.FSHTSpectralBackend : SpectralBackends.NUFSHTSpectralBackend
     other    = path === :regular ? "SpectralBackends.NUFSHTSpectralBackend (scattered points)" : "SpectralBackends.FSHTSpectralBackend (regular grid)"
     (spectral === nothing || spectral isa expected) || throw(ArgumentError(
         "spherical transfer on a $(path === :regular ? "regular colatitude–longitude grid" : "scattered point set") " *
         "uses $(nameof(expected)); got transform = $(typeof(spectral)). Use $other for the other sampling."))
-    execution = Types.resolve_execution(execution)
-    host = execution isa Union{ComputationalBackends.SerialBackend, ComputationalBackends.ThreadedBackend}
-    device = path === :scattered && execution isa ComputationalBackends.AbstractGPUBackend
-    host || device || throw(ArgumentError(
-        "the spherical transfer of one field runs on one process; got execution = $(typeof(execution)). " *
-        "Supported: SerialBackend, ThreadedBackend" *
-        (path === :scattered ? ", GPUBackend. " : "; FastSphericalHarmonics runs on the host, and scattered points " *
-         "(NUFSHT) take GPUBackend. ") *
-        "Independent snapshots distribute with `mpi_batch_map`."))
-    return nothing
+    return Types.resolve_execution(execution)
 end
+
+# The host backend FastSphericalHarmonics runs on under `execution`: itself on the host, the calling process's own on
+# a process backend.
+_fsh_execution(e::Union{ComputationalBackends.AbstractSerialBackend, ComputationalBackends.AbstractThreadedBackend}) = e
+_fsh_execution(e::Union{ComputationalBackends.AbstractDistributedBackend, ComputationalBackends.AbstractMPIBackend}) =
+    _fsh_execution(Types.resolve_execution(ComputationalBackends.local_backend(e)))
+_fsh_execution(::ComputationalBackends.AbstractExecutionBackend) = ComputationalBackends.SerialBackend()
+
+# A field as the host `Float64` matrix FastSphericalHarmonics transforms: the field itself when it is one, a copy
+# otherwise. The GPUArraysCore extension copies a device field.
+_host_matrix(x::AbstractMatrix{Float64}) = x
+_host_matrix(x::AbstractMatrix) = Matrix{Float64}(x)
+
+# Where a workspace's product grids run under `execution`: on it, or for a process backend on the calling process's
+# own backend, the points plan alone being divided among the processes.
+_grid_execution(e::ComputationalBackends.AbstractExecutionBackend) = e
+_grid_execution(e::Union{ComputationalBackends.AbstractDistributedBackend, ComputationalBackends.AbstractMPIBackend}) =
+    Types.resolve_execution(ComputationalBackends.local_backend(e))
 
 # ---------------------------------------------------------------------------
 # Spectral energy/enstrophy transfer for 2D non-divergent (barotropic) flow on the sphere.
@@ -116,7 +125,7 @@ point set and reuse it across snapshots. The plans hold NUFFT resources that
 """
 struct ScatteredSphericalTransferWorkspace{P0, F0, G1, G0, L0, CM, CB, CG, RF, RG, DC, PB, TC, QW, RES, R}
     plan0::P0        # real spin-0 plan at lmax over the scattered points (the vorticity fit)
-    fit0::F0         # the operator the vorticity is fitted on: `plan0`, or it under the fit's point weights
+    weights0::F0     # the fit's point weights in the plan's memory; `nothing` for the unweighted fit
     grid1::G1        # spin-1 synthesis at lmax over the grid, two columns (ðψ, ðζ)
     grid0::G0        # real spin-0 plan at lmax over the grid (the Jacobian's projection)
     lsmr0::L0        # LSMR workspace of the fit; `nothing` when `qw` makes analysis a projection
@@ -150,7 +159,9 @@ end
 # The barotropic (`Val(0)`) or divergent (`Val(1)`) workspace on a tensor-product grid's axes, colatitudes `θ` by a
 # full circle of equally spaced longitudes `φ`, its fields `(length(θ), length(φ))` in column-major order, with the
 # scattered workspaces' keywords; a method of the NUFSHT extension.
-function _tensor_transfer_workspace end
+_tensor_transfer_workspace(args...; kwargs...) = throw(ArgumentError(
+    "the transfer over a tensor-product grid's axes, and over FastSphericalHarmonics' nodes on a device, runs " *
+    "NUFSHT; run `using NUFSHT`."))
 
 """
     spherical_transfer_reduce(degree_of_mode, ψ_lm, ζ_lm, A_lm, lmax) -> SphericalTransferResult
@@ -382,7 +393,7 @@ coefficient, field and reduction buffer and the result. The plans hold NUFFT res
 """
 struct ScatteredDivergentSphericalTransferWorkspace{PP, FP, GP, G0, LP, CM, CV, RF, CG, RG, DC, MS, PB, TC, QW, RES, R}
     planp::PP        # spin+1 plan at lmax over the scattered points (the fit of U₊)
-    fitp::FP         # the operator U₊ is fitted on: `planp`, or it under the fit's point weights
+    weightsp::FP     # the fit's point weights in the plan's memory; `nothing` for the unweighted fit
     gridp::GP        # spin+1 plan at lmax over the grid (U₊, the projection of (iζ + ½δ)U₊)
     grid0::G0        # spin-0 plan at lmax over the grid (iζ + ½δ, the projection of ½|u|²)
     lsmrp::LP        # LSMR workspace of the fit; `nothing` when `qw` makes analysis a projection

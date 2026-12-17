@@ -10,6 +10,8 @@ FIT.Types._is_device(::GPUArraysCore.AbstractGPUArray) = true
 FIT.Types.resolve_execution(::ComputationalBackends.AutoBackend, input::GPUArraysCore.AbstractGPUArray) =
     FIT.Types._device_execution(input)
 
+FIT.Spherical._host_matrix(x::GPUArraysCore.AnyGPUMatrix{Float64}) = Matrix{Float64}(x)
+
 function FIT.BandTransfer._band_tables(proto::GPUArraysCore.AbstractGPUArray, W::FIT.BandTransfer.BandWeights)
     idx = copyto!(similar(proto, Int32, size(W.idx)), W.idx)
     table = copyto!(similar(proto, eltype(W.table), size(W.table)), W.table)
